@@ -1,11 +1,12 @@
 from flask import Flask, request, jsonify
-from playwright.sync_api import sync_playwright
 
 import os
 import re
 import json
 import time
 import statistics
+import gc
+import threading
 import traceback
 import requests
 
@@ -13,6 +14,9 @@ from urllib.parse import urlencode
 
 
 app = Flask(__name__)
+
+# Serializa analises pesadas: 512MB nao comporta duas ao mesmo tempo
+ANALISE_LOCK = threading.RLock()
 
 
 # =========================================================
@@ -718,11 +722,7 @@ def buscar_produtos_api(
 
     payload = {
 
-        "facets": [
-            "specification.*",
-            "brand",
-            "nodes"
-        ],
+        "facets": [],
 
         "params":
             params_busca,
@@ -768,6 +768,7 @@ def buscar_produtos_api(
     resposta.raise_for_status()
 
     dados = resposta.json()
+    resposta.close()
 
     hits = dados.get(
         "hits",
@@ -780,6 +781,8 @@ def buscar_produtos_api(
         )
         for produto in hits
     ]
+
+    del dados, hits
 
     return {
         "termo":
@@ -1832,6 +1835,21 @@ def decidir_item(
     nome,
     preferencias_texto
 ):
+    # Uma analise por vez + libera memoria ao fim de cada item
+    with ANALISE_LOCK:
+        try:
+            return _decidir_item_impl(
+                nome,
+                preferencias_texto
+            )
+        finally:
+            gc.collect()
+
+
+def _decidir_item_impl(
+    nome,
+    preferencias_texto
+):
 
     preferencias = parse_preferencias(
         preferencias_texto
@@ -2077,7 +2095,12 @@ def criar_browser(
             "--no-sandbox",
             "--disable-dev-shm-usage",
             "--disable-gpu",
-            "--disable-setuid-sandbox"
+            "--disable-setuid-sandbox",
+            "--disable-extensions",
+            "--no-first-run",
+            "--disable-background-networking",
+            "--renderer-process-limit=1",
+            "--js-flags=--max-old-space-size=128"
         ]
     )
 
@@ -2217,11 +2240,35 @@ def gerar_sessao():
             "Credenciais do Mateus não configuradas."
         )
 
+    from playwright.sync_api import sync_playwright
+
     with sync_playwright() as p:
 
         browser = criar_browser(
             p
         )
+
+        try:
+            return _gerar_sessao_com_browser(
+                browser,
+                usuario,
+                senha
+            )
+        finally:
+            try:
+                browser.close()
+            except Exception:
+                pass
+            gc.collect()
+
+
+def _gerar_sessao_com_browser(
+    browser,
+    usuario,
+    senha
+):
+
+    if True:
 
         context = browser.new_context(
             viewport={
@@ -2285,8 +2332,6 @@ def gerar_sessao():
 
         if "/login" in url_final:
 
-            browser.close()
-
             raise Exception(
                 "Login não foi concluído."
             )
@@ -2300,8 +2345,6 @@ def gerar_sessao():
         )
 
         salvar_meta_sessao()
-
-        browser.close()
 
     return {
         "status":
@@ -3099,6 +3142,18 @@ def home():
             ]
         }
     )
+
+
+@app.after_request
+def _liberar_memoria(resposta):
+    if request.path in (
+        "/executar-compra",
+        "/montar-carrinho",
+        "/montar-carrinho-validado",
+        "/gerar-sessao",
+    ):
+        gc.collect()
+    return resposta
 
 
 # =========================================================
