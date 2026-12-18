@@ -676,6 +676,48 @@ def produto_curadoria(produto):
     }
 
 
+
+# =========================================================
+# ERROS SEGUROS (nunca propagar HTML cru pro frontend)
+# =========================================================
+
+class MercadoBloqueadoError(Exception):
+    """Mercado respondeu desafio/bloqueio temporario (ex.: Cloudflare)."""
+    pass
+
+
+MSG_MERCADO_BLOQUEADO = (
+    "O mercado bloqueou temporariamente a consulta "
+    "(protecao anti-robo). Aguarde alguns minutos e "
+    "toque em Analisar compra novamente."
+)
+
+
+def _parece_html_ou_desafio(texto):
+    t = (texto or "").lower()
+    return (
+        "<!doctype" in t or "<html" in t
+        or "just a moment" in t
+        or "challenges.cloudflare.com" in t
+        or "attention required" in t
+    )
+
+
+def mensagem_erro_segura(erro):
+    """Mensagem curta e sem HTML para exibir no app."""
+    if isinstance(erro, MercadoBloqueadoError):
+        return MSG_MERCADO_BLOQUEADO
+    texto = str(erro or "")
+    if _parece_html_ou_desafio(texto):
+        return MSG_MERCADO_BLOQUEADO
+    # Remove tags e limita tamanho
+    texto = re.sub(r"<[^>]+>", " ", texto)
+    texto = re.sub(r"\s+", " ", texto).strip()
+    if not texto:
+        return "Erro inesperado ao consultar o mercado. Tente novamente."
+    return texto[:300]
+
+
 # =========================================================
 # BUSCA API
 # =========================================================
@@ -758,17 +800,62 @@ def buscar_produtos_api(
             )
     }
 
-    resposta = requests.post(
-        MATEUS_API,
-        json=payload,
-        headers=headers,
-        timeout=30
+    headers["Accept-Language"] = "pt-BR,pt;q=0.9,en;q=0.8"
+    headers["sec-ch-ua"] = (
+        '"Chromium";v="151", "Google Chrome";v="151", '
+        '"Not-A.Brand";v="99"'
     )
+    headers["sec-ch-ua-mobile"] = "?0"
+    headers["sec-ch-ua-platform"] = '"Windows"'
+    headers["Sec-Fetch-Dest"] = "empty"
+    headers["Sec-Fetch-Mode"] = "cors"
+    headers["Sec-Fetch-Site"] = "same-site"
 
-    resposta.raise_for_status()
+    dados = None
+    ultimo_erro = None
 
-    dados = resposta.json()
-    resposta.close()
+    for tentativa in range(3):
+        try:
+            resposta = requests.post(
+                MATEUS_API,
+                json=payload,
+                headers=headers,
+                timeout=30
+            )
+        except requests.RequestException as erro:
+            ultimo_erro = erro
+            if tentativa < 2:
+                time.sleep(1.5 * (tentativa + 1))
+                continue
+            raise MercadoBloqueadoError(MSG_MERCADO_BLOQUEADO)
+
+        try:
+            corpo = resposta.text or ""
+            tipo = resposta.headers.get("Content-Type", "")
+            bloqueado = (
+                resposta.status_code in (403, 429, 503)
+                or _parece_html_ou_desafio(corpo[:2000])
+                or "json" not in tipo.lower()
+            )
+            if bloqueado:
+                ultimo_erro = MercadoBloqueadoError(
+                    MSG_MERCADO_BLOQUEADO
+                )
+                if tentativa < 2:
+                    time.sleep(1.5 * (tentativa + 1))
+                    continue
+                raise ultimo_erro
+            resposta.raise_for_status()
+            dados = resposta.json()
+            break
+        except ValueError:
+            # Corpo nao-JSON (ex.: pagina de desafio)
+            if tentativa < 2:
+                time.sleep(1.5 * (tentativa + 1))
+                continue
+            raise MercadoBloqueadoError(MSG_MERCADO_BLOQUEADO)
+        finally:
+            resposta.close()
 
     hits = dados.get(
         "hits",
@@ -2683,9 +2770,7 @@ def preparar_lote(
                         "ERRO_ANALISE",
 
                     "motivo":
-                        str(
-                            erro
-                        )
+                        mensagem_erro_segura(erro)
                 }
             )
 
@@ -3224,9 +3309,7 @@ def gerar_sessao_route():
                     "erro",
 
                 "erro":
-                    str(
-                        e
-                    ),
+                    mensagem_erro_segura(e),
 
                 "trace":
                     traceback.format_exc()
@@ -3348,9 +3431,7 @@ def executar_compra():
                             quantidade,
 
                         "motivo":
-                            str(
-                                erro
-                            ),
+                            mensagem_erro_segura(erro),
 
                         "escolhido":
                             None,
@@ -3396,9 +3477,7 @@ def executar_compra():
                     "erro",
 
                 "erro":
-                    str(
-                        e
-                    ),
+                    mensagem_erro_segura(e),
 
                 "trace":
                     traceback.format_exc()
@@ -3640,9 +3719,7 @@ def montar_carrinho():
                     "erro",
 
                 "erro":
-                    str(
-                        e
-                    ),
+                    mensagem_erro_segura(e),
 
                 "trace":
                     traceback.format_exc()
@@ -3927,9 +4004,7 @@ def montar_carrinho_validado():
                     "erro",
 
                 "erro":
-                    str(
-                        e
-                    ),
+                    mensagem_erro_segura(e),
 
                 "trace":
                     traceback.format_exc()
